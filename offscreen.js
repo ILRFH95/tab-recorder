@@ -4,6 +4,7 @@
 // 兩個集合之間不留空檔，所以檔案在任何時刻都不會被誤認成「未存的錄影」。
 import { OpfsWriter, pickMimeType, createCroppedTrack, computeRect, autoPauseStep, chooseBitrate, limitSize, captureScale } from './recorder-core.js';
 import { tempFileName } from './common.js';
+import { DirectLink, RemoteRecorder } from './direct-video.js';
 import { logStart, logBeat, logEnd, logWriteError, segmentStartEntry, segmentEndFields, countConcurrent, BEAT_INTERVAL_MS } from './rec-log.js';
 
 const MAX_QUEUED_BYTES = 256 * 1024 * 1024; // 還沒寫進硬碟的資料超過這個量就停止錄影
@@ -11,6 +12,10 @@ const MAX_QUEUED_BYTES = 256 * 1024 * 1024; // 還沒寫進硬碟的資料超過
 const PAUSE_AFTER_MS = 30000;
 const RESUME_AFTER_MS = 3000;
 const SOUND_RMS = 0.004; // 約 -48 dBFS，低於這個音量算沒聲音
+// 直接錄影片（見檔案最後面）
+const DIRECT_WAIT_MS = 5000; // 等網頁連上來的上限
+const REATTACH_MS = 3000; // 影片不見了之後，每隔多久找一次
+const NO_AUDIO_WAIT_MS = 10000; // 重新找到的影片沒有聲音軌，超過這麼久就不等聲音了
 const writer = new OpfsWriter('opfs-worker.js');
 const recs = new Map(); // id -> 錄影
 const busy = new Set(); // 正在寫入的 OPFS 檔名
@@ -150,7 +155,10 @@ function snapshot() {
       // 要求的擷取倍率。影格尺寸一定等於要求的尺寸（分頁擷取是固定解析度），
       // 瀏覽器有沒有真的用這個倍率重畫，從擷取端看不出來，所以只回報要求值
       captureScale: r.captureScale,
-      hasAudio: Boolean(r.monitor),
+      hasAudio: Boolean(r.monitor), // 「靜音播放」按鈕用；直接錄影片時沒有攔截分頁的聲音，用網頁自己的靜音就好
+      method: r.direct ? 'direct' : 'tab',
+      methodNote: r.methodNote,
+      lostPage: r.lostPage,
       monitorMuted: r.monitor ? r.monitor.gain.value === 0 : false,
     })),
     busyFiles: [...busy, ...downloading.keys()],
@@ -190,7 +198,11 @@ async function start(msg) {
     videoGone: false,
     videoStateAt: 0,
     captureScale: scale, // 要求的擷取倍率（瀏覽器不一定照做）
+    direct: msg.direct || null, // 直接錄影片：{frameId, w, h}；null 是擷取分頁
+    methodNote: msg.methodNote || '', // 選了「直接錄影片」卻改用一般錄影的原因
+    lostPage: false, // 直接錄影片時，影片不見了（網頁重新整理、換影片），等它回來；這時一定是暫停的、沒有正在寫的檔案
   };
+  if (rec.direct) return startDirect(rec, streamId, tabPxW, tabPxH);
 
   try {
     rec.media = await navigator.mediaDevices.getUserMedia({
@@ -252,6 +264,7 @@ async function start(msg) {
 }
 
 function releaseCapture(rec) {
+  rec.link?.close(); // 直接錄影片：網頁那邊發現斷線就會自己清乾淨
   rec.cropper?.stop();
   rec.media?.getTracks().forEach((t) => t.stop());
   rec.audioCtx?.close().catch(() => {});
@@ -278,11 +291,12 @@ async function startSegment(rec) {
     rec.bitrateMbps = chooseBitrate(
       rec.settings.bitrateMbps, info.outW || rec.estOut.w, info.outH || rec.estOut.h, rec.settings.fps, rec.source?.kbps,
     );
-    const mr = new MediaRecorder(rec.stream, {
+    const options = {
       mimeType: rec.mime,
       videoBitsPerSecond: rec.bitrateMbps * 1e6,
       audioBitsPerSecond: 128000,
-    });
+    };
+    const mr = rec.direct ? new RemoteRecorder(rec.link, options) : new MediaRecorder(rec.stream, options);
     seg = { name, mr, startedAt: Date.now(), chain: Promise.resolve(), failed: false, pausedMs: 0 }; // pausedMs：這段裡手動暫停的時間，分段計時要扣掉
     seg.stopped = new Promise((resolve) => { mr.onstop = resolve; });
     mr.ondataavailable = (e) => {
@@ -304,12 +318,20 @@ async function startSegment(rec) {
     };
     mr.onerror = (e) => endWithError(rec, `錄影錯誤：${e.error?.message || e.error || '未知'}`);
     mr.start(1000); // 每秒產生一段資料並寫進硬碟
+    if (rec.direct) {
+      await mr.opened; // 網頁那邊確定開始錄了才算數
+      if (rec.stopping) throw new Error('stopping');
+    }
   } catch (err) {
+    if (rec.direct && seg) {
+      seg.failed = true; // 檔案要刪了，晚到的資料不要再寫
+      seg.mr.abort();
+    }
     // 建立或開始失敗、或開檔期間使用者按了停止：關檔並刪掉這個空檔
     await writer.close(name).catch(() => {});
     busy.delete(name);
     (await navigator.storage.getDirectory()).removeEntry(name).catch(() => {});
-    if (rec.stopping) return;
+    if (rec.stopping || rec.lostPage) return; // lostPage：開檔期間影片不見了，不算錯誤，等它回來再開
     throw err;
   }
 
@@ -435,6 +457,10 @@ function setUserPaused(rec, paused) {
       rec.paused = true;
       rec.pausedAt = now;
     }
+  } else if (rec.lostPage) {
+    // 影片不見了：只解除手動暫停，等影片回來再開新檔案
+    rec.userPaused = false;
+    rec.userPausedAt = null;
   } else if (seg || rec.rotating) {
     // 有正在寫的檔案，或新的一段正在開（這時 seg 可能是 null）：接著錄在同一個檔案
     if (seg?.mr.state === 'paused') seg.mr.resume();
@@ -460,13 +486,147 @@ function setUserPaused(rec, paused) {
 
 function checkAutoPause(rec, now) {
   if (!rec.settings.autoPause || rec.stopping || rec.rotating || rec.userPaused) return;
+  if (rec.lostPage) return; // 影片不見了：等它回來，不用判斷
   // 追蹤程式每 10 秒至少回報一次；超過 25 秒沒消息（例如換頁）就不採用舊的影片狀態，只看畫面
   const videoGone = rec.videoGone && now - rec.videoStateAt < 25000;
   const hasPicture = !rec.cropper.info.dark && !videoGone;
-  const hasSound = Boolean(rec.analyser) && now - rec.lastSoundAt < 1500;
+  // 直接錄影片時音量由網頁每秒回報一次；超過 5 秒沒回報就當作有聲音，寧可不自動暫停
+  const hasSound = rec.direct
+    ? rec.hasAudioTrack && (now - rec.lastSoundAt < 2500 || now - rec.infoAt > 5000)
+    : Boolean(rec.analyser) && now - rec.lastSoundAt < 1500;
   const action = autoPauseStep(rec, hasPicture || hasSound, now, PAUSE_AFTER_MS, RESUME_AFTER_MS);
   if (action === 'pause') pauseRecording(rec);
   else if (action === 'resume') resumeRecording(rec);
+}
+
+// ---- 直接錄影片 ----
+// MediaRecorder 在網頁裡跑（見 direct-video.js），這裡只換掉資料來源；分段、暫停、寫檔都和一般錄影共用。
+// 影片不見了（重新整理、換影片、播完）只有一種處理：斷線 → 存下目前這段、暫停，每 3 秒找一次，找到就開新檔案接著錄。
+
+// 開始。任一步失敗都收乾淨再拋錯，由背景程式改用一般錄影
+async function startDirect(rec, streamId, tabPxW, tabPxH) {
+  try {
+    // 保活：開一個每秒 1 格、沒有人讀的分頁擷取，分頁在背景時瀏覽器才不會節流它，也靠它知道分頁被關掉。
+    // 尺寸要跟分頁一樣大：被擷取的分頁進全螢幕時，瀏覽器會把網頁縮成擷取的尺寸，要求得小，使用者看到的就只有一小塊
+    rec.media = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId, maxWidth: tabPxW, maxHeight: tabPxH, maxFrameRate: 1 },
+      },
+    });
+    const { frameId, w, h } = rec.direct;
+    rec.captureScale = 1;
+    rec.cropper = { info: { outW: w, outH: h, dark: false }, refresh() {}, stop() {} }; // 沒有裁切，輸出尺寸整個錄影固定
+    await connectDirect(rec, 'directInject', { frameId, needAudio: rec.settings.audio });
+    await startSegment(rec);
+    if (!rec.current) throw new Error('影片沒有回應'); // 開檔期間就斷線了
+  } catch (err) {
+    releaseCapture(rec);
+    throw err;
+  }
+  recs.set(rec.id, rec);
+  sendTick();
+  const [track] = rec.media.getVideoTracks();
+  track.addEventListener('ended', () => stop(rec.id)); // 分頁被關掉
+  if (track.readyState === 'ended') stop(rec.id); // 還沒接上就已經關掉
+}
+
+const directWaits = new Map(); // 錄影 id -> 正在等網頁連上來的 { rec, resolve, reject, link }
+
+// 請背景程式把錄影的程式放進網頁，等它連上來。成功後 rec.link 就是這條連線
+async function connectDirect(rec, type, { frameId, needAudio }) {
+  const wait = { rec };
+  const hello = new Promise((resolve, reject) => {
+    wait.resolve = resolve;
+    wait.reject = reject;
+  });
+  hello.catch(() => {});
+  directWaits.set(rec.id, wait); // 先登記再請背景程式注入，連上來時才認得
+  let timer = null;
+  try {
+    const { w, h } = rec.direct;
+    const cmd = { recId: rec.id, w, h, fps: rec.settings.fps, wantAudio: rec.settings.audio, needAudio, soundRms: SOUND_RMS };
+    const asked = chrome.runtime.sendMessage({ target: 'sw', type, tabId: rec.tabId, frameId, cmd }).then((res) => {
+      if (!res?.ok) throw new Error(res?.error || '背景程式沒有回應');
+    });
+    asked.catch(wait.reject);
+    // 重新連上時網頁可能還在載入，注入會等它載完：等有結果了才開始算時間，免得注入還沒完成就又試一次
+    if (rec.lostPage) await asked.catch(() => {});
+    timer = setTimeout(() => wait.reject(new Error('影片沒有回應')), DIRECT_WAIT_MS);
+    const { link, hasAudio } = await hello;
+    if (link.dead) throw new Error('影片沒有回應');
+    if (rec.stopping) { // 等待期間按了停止
+      link.close();
+      throw new Error('錄影已經結束');
+    }
+    rec.link = link;
+    link.onLost = () => onDirectLost(rec);
+    link.onInfo = (m) => {
+      rec.infoAt = Date.now();
+      rec.cropper.info.dark = m.dark;
+      if (m.sound !== false) rec.lastSoundAt = rec.infoAt; // null 是量不到，當作有聲音
+    };
+    rec.infoAt = rec.lastSoundAt = Date.now();
+    rec.cropper.info.dark = false;
+    rec.hasAudioTrack = hasAudio;
+    rec.mime = pickMimeType(rec.settings.codec, hasAudio);
+  } finally {
+    clearTimeout(timer);
+    if (rec.link !== wait.link) wait.link?.close(); // 沒有成功：斷線，網頁那邊才會停掉
+    if (directWaits.get(rec.id) === wait) directWaits.delete(rec.id);
+  }
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port.name.startsWith('direct:')) return;
+  const id = port.name.slice('direct:'.length);
+  const wait = directWaits.get(id);
+  // 沒有在等的（例如停止之後才連上來的）一律拒絕，網頁那邊斷線就會停掉
+  if (!wait || wait.rec.stopping || port.sender?.id !== chrome.runtime.id || port.sender.tab?.id !== wait.rec.tabId) {
+    port.disconnect();
+    return;
+  }
+  directWaits.delete(id); // 只接一條
+  const link = new DirectLink(port);
+  wait.link = link;
+  link.onLost = () => wait.reject(new Error('影片沒有回應'));
+  link.onHello = ({ hasAudio }) => wait.resolve({ link, hasAudio });
+});
+
+// 斷線而且不是自己停止的。不用 pauseRecording：它在手動暫停時不會動作，檔案會一直開著
+function onDirectLost(rec) {
+  if (rec.stopping || rec.lostPage) return;
+  const seg = rec.current;
+  rec.current = null;
+  rec.lostPage = true;
+  rec.reattachAt = Date.now();
+  rec.noAudioSince = null;
+  rec.activeSince = null;
+  if (!rec.paused) {
+    rec.paused = true;
+    rec.pausedAt = Date.now();
+  }
+  if (seg) finishSegment(rec, seg, 'pause');
+  sendTick();
+}
+
+async function reattachDirect(rec) {
+  rec.reattaching = true;
+  try {
+    const needAudio = rec.settings.audio && !(rec.noAudioSince && Date.now() - rec.noAudioSince >= NO_AUDIO_WAIT_MS);
+    await connectDirect(rec, 'directReattach', { needAudio });
+    if (rec.settings.audio && !rec.hasAudioTrack) noteError(rec.title, '重新找到的影片沒有聲音可錄，接下來只錄畫面');
+    rec.lostPage = false;
+    // 手動暫停中就維持暫停，按「繼續」時才開新檔案
+    if (rec.userPaused) sendTick();
+    else resumeRecording(rec);
+  } catch (err) {
+    // 影片還沒回來，3 秒後再試
+    rec.noAudioSince = err.message === '影片沒有聲音可錄' ? rec.noAudioSince ?? Date.now() : null;
+  } finally {
+    rec.reattaching = false;
+    rec.reattachAt = Date.now();
+  }
 }
 
 // 把 OPFS 裡的檔案交給瀏覽器下載。下載完成後由 service worker 刪掉暫存。
@@ -503,6 +663,7 @@ setInterval(() => {
   const now = Date.now();
   for (const rec of recs.values()) {
     checkAutoPause(rec, now);
+    if (rec.lostPage && !rec.reattaching && !rec.rotating && now - rec.reattachAt >= REATTACH_MS) reattachDirect(rec);
     const segMs = rec.settings.segmentMinutes * 60000;
     // 手動暫停中不分段；時間扣掉這段裡暫停的部分，繼續後錄滿剩下的時間才分段
     if (segMs > 0 && rec.current && !rec.paused && !rec.stopping && !rec.rotating && now - rec.current.startedAt - rec.current.pausedMs >= segMs) {

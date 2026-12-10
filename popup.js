@@ -295,13 +295,14 @@ function updateClocks() {
     for (const node of document.querySelectorAll(`[data-clock="${r.id}"]`)) node.textContent = fmtClock(recordedMs(r, now));
     const where = `${r.cropLabel}${r.size ? ` ${r.size}` : ''}`;
     // segStartedAt 是 null 而且沒暫停：新的一段還在開檔，這時不能算時間
-    const seg = r.userPaused
+    let seg = r.userPaused
       ? `已暫停 ${fmtClock(now - r.userPausedAt)} · ${where}`
       : r.paused
         ? `沒畫面也沒聲音，自動暫停中 ${fmtClock(now - r.pausedAt)} · ${where}`
         : r.segStartedAt == null
           ? `準備中 · ${where}`
           : `第 ${r.part} 段 ${fmtClock(now - r.segStartedAt)} · ${where}`;
+    if (r.lostPage) seg = `影片不見了，等它恢復 · ${where}`;
     for (const node of document.querySelectorAll(`[data-seg="${r.id}"]`)) node.textContent = seg;
     for (const node of document.querySelectorAll(`[data-src="${r.id}"]`)) node.textContent = sourceLine(r);
   }
@@ -312,11 +313,13 @@ function sourceLine(r) {
   let rec = `錄影 ${r.size || '—'}${r.bitrateMbps ? ` · ${r.bitrateMbps} Mbps` : ''}`;
   // 有要求高解析擷取時，顯示要求了幾倍。瀏覽器有沒有照做看不出來，不能寫成「實際」倍率
   if (r.captureScale > 1) rec += ` · 已要求 ${r.captureScale}× 擷取`;
-  if (!r.source?.w) return rec;
+  // 用哪一種錄法：選項開著但改用一般錄影時寫出原因；選項沒開就不寫
+  const how = r.method === 'direct' ? ' · 直接錄影片' : r.methodNote ? ` · 一般錄影（${r.methodNote}）` : '';
+  if (!r.source?.w) return rec + how;
   let kbps = ' · 位元率量測中';
   if (r.source.kbps) kbps = ` · 約 ${(r.source.kbps / 1000).toFixed(1)} Mbps`;
   else if (r.source.measurable === false) kbps = ' · 量不到位元率';
-  return `來源 ${r.source.w}×${r.source.h}${kbps} → ${rec}`;
+  return `來源 ${r.source.w}×${r.source.h}${kbps} → ${rec}${how}`;
 }
 
 // ---- 未存的錄影 ----
@@ -412,7 +415,7 @@ async function deletePreset(id) {
 
 async function initSettings() {
   const s = await getSettings();
-  const fields = ['segmentMinutes', 'folder', 'audio', 'codec', 'bitrateMbps', 'fps', 'autoPause'];
+  const fields = ['segmentMinutes', 'folder', 'audio', 'codec', 'bitrateMbps', 'fps', 'autoPause', 'directVideo'];
   for (const key of fields) {
     const input = $(`#${key}`);
     if (input.type === 'checkbox') input.checked = s[key];

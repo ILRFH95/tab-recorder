@@ -8,6 +8,7 @@ export const DEFAULT_SETTINGS = {
   bitrateMbps: 6,
   fps: 30,
   autoPause: true, // 沒畫面也沒聲音 30 秒就自動暫停，恢復後存成新檔案
+  directVideo: false, // 「自動框住影片」時直接錄網頁裡的影片，不擷取分頁畫面
 };
 
 export async function getSettings() {

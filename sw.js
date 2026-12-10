@@ -2,6 +2,7 @@
 // 真正的錄影在 offscreen 文件裡進行（它會一直存在，service worker 可能被暫停）。
 import { getSettings, fmtBadge, safeName, downloadFileName, recordedMs } from './common.js';
 import { runVideoTracker } from './video-tracker.js';
+import { probeDirect, injectDirect } from './direct-video.js';
 
 const EMPTY = { recordings: [], busyFiles: [], errors: [] };
 let lastState = EMPTY;
@@ -53,8 +54,9 @@ async function doStartRecording({ tabId, crop, cropLabel, screenDpr, pageDpr, au
   if (lastState.recordings.some((r) => r.tabId === tabId)) throw new Error('這個分頁已經在錄影了');
   const tab = await chrome.tabs.get(tabId);
   let source = null;
+  let found = null; // 「自動框住影片」量到的影片
   if (autoVideo) {
-    const found = await runVideoTracker(tabId, null).catch(() => null);
+    found = await runVideoTracker(tabId, null).catch(() => null);
     if (!found) throw new Error('這個頁面找不到正在顯示的影片');
     crop = { x: found.x, y: found.y, w: found.w, h: found.h };
     if (found.srcW && found.srcH) source = { w: found.srcW, h: found.srcH, kbps: null };
@@ -68,22 +70,40 @@ async function doStartRecording({ tabId, crop, cropLabel, screenDpr, pageDpr, au
     screenDpr = pageDpr / zoom;
   }
   const warnings = [];
-  // 串流 ID 只有幾秒有效，準備工作都做完才取得，馬上交給錄影程序
-  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-  const res = await toOffscreen({
-    type: 'start',
-    streamId,
-    tabId,
-    title: tab.title,
-    tabW: tab.width || 1280,
-    tabH: tab.height || 720,
-    screenDpr,
-    crop: crop || null,
-    source,
-    cropLabel: cropLabel || (crop ? '自訂範圍' : '整個分頁'),
-    autoVideo: Boolean(autoVideo),
-    settings,
-  });
+  const start = async (extra) => {
+    // 串流 ID 只有幾秒有效，準備工作都做完才取得，馬上交給錄影程序
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+    return toOffscreen({
+      type: 'start',
+      streamId,
+      tabId,
+      title: tab.title,
+      tabW: tab.width || 1280,
+      tabH: tab.height || 720,
+      screenDpr,
+      crop: crop || null,
+      source,
+      cropLabel: cropLabel || (crop ? '自訂範圍' : '整個分頁'),
+      autoVideo: Boolean(autoVideo),
+      settings,
+      ...extra,
+    });
+  };
+  let res = null;
+  let methodNote = ''; // 選了「直接錄影片」卻改用一般錄影的原因
+  if (autoVideo && settings.directVideo) {
+    const probe = await probeDirect(tabId, settings.audio, found).catch(() => ({ ok: false, reason: '網站不允許' }));
+    methodNote = probe.reason || '';
+    if (probe.ok) {
+      try {
+        res = await start({ direct: { frameId: probe.frameId, w: probe.w, h: probe.h } });
+      } catch (e) {
+        console.warn('[direct]', e);
+        methodNote = '直接錄影片沒有成功';
+      }
+    }
+  }
+  res ??= await start({ methodNote });
   applyState(res.state);
   const rec = res.state.recordings.find((r) => r.tabId === tabId);
   if (autoVideo && rec) {
@@ -140,7 +160,7 @@ function updateBadges() {
   const lines = recs.map((r) => {
     const title = r.title.length > 24 ? `${r.title.slice(0, 24)}…` : r.title;
     const seg = r.part > 1 ? `，第 ${r.part} 段` : '';
-    const pause = r.userPaused ? '，暫停中' : r.paused ? '，自動暫停中' : '';
+    const pause = r.lostPage ? '，影片不見了' : r.userPaused ? '，暫停中' : r.paused ? '，自動暫停中' : '';
     return `● ${fmtMinutes(recordedMs(r, now))}${seg}${pause}　${title}`;
   });
   setTooltip(`錄影中 ${recs.length} 個（點圖示看精確時間）\n${lines.join('\n')}`);
@@ -489,6 +509,17 @@ async function handle(msg, sender) {
       if (!(await hasOffscreen())) throw new Error('錄影已經結束');
       await toOffscreen({ type: 'updateCrop', id: msg.recId, crop: msg.crop, videoState: msg.videoState, source: msg.source });
       return {};
+    case 'directInject': // 「直接錄影片」開始：錄影程序準備好接收了，把錄影的程式放進網頁
+      await injectDirect(msg.tabId, msg.frameId, msg.cmd);
+      return {};
+    case 'directReattach': { // 「直接錄影片」的影片不見了（重新整理、換影片）：再找一次，找到就接上
+      const found = await runVideoTracker(msg.tabId, null);
+      const probe = await probeDirect(msg.tabId, msg.cmd.needAudio, found);
+      if (!probe.ok) throw new Error(probe.reason);
+      await injectDirect(msg.tabId, probe.frameId, msg.cmd);
+      await runVideoTracker(msg.tabId, msg.cmd.recId).catch(() => {}); // 重新整理後追蹤程式也不在了
+      return {};
+    }
     case 'deleteFile':
       return withOp(() => deleteFile(msg.name));
     case 'savePreset':

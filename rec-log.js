@@ -260,8 +260,9 @@ export function segmentStartEntry(rec, seg, part, concurrent) {
     fps: orNull(rec.settings?.fps),
     bitrateMbps: orNull(rec.bitrateMbps),
     mime: rec.mime || null,
-    audio: Boolean(rec.monitor),
+    audio: Boolean(rec.monitor || rec.hasAudioTrack), // hasAudioTrack：直接錄影片時沒有 monitor
     autoPause: Boolean(rec.settings?.autoPause),
+    method: rec.direct ? 'direct' : 'tab', // 直接錄影片／擷取分頁
   };
 }
 
@@ -320,6 +321,7 @@ export const CSV_COLUMNS = [
   'end_reason', 'concurrent', 'crop_kind', 'capture_scale',
   'out_w', 'out_h', 'src_w', 'src_h', 'src_kbps',
   'fps', 'bitrate_mbps', 'mime', 'audio', 'hide_cursor', 'auto_pause', 'write_error', // hide_cursor：已移除的功能，只有舊紀錄有值
+  'method',
 ];
 
 export function toCsv(rows, now = Date.now()) {
@@ -339,6 +341,7 @@ export function toCsv(rows, now = Date.now()) {
       reason, r.concurrent, r.cropKind, r.captureScale,
       r.outW || null, r.outH || null, r.srcW, r.srcH, r.srcKbps,
       r.fps, r.bitrateMbps, r.mime, r.audio, r.hideCursor, r.autoPause, r.writeError ? 1 : 0,
+      r.method,
     ].map(cell).join(','));
   }
   return BOM + lines.join('\r\n') + '\r\n';
