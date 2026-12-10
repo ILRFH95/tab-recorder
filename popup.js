@@ -9,7 +9,8 @@ let tab = null;
 let state = { recordings: [], busyFiles: [] };
 let presets = [];
 let structureKey = '';
-let lastError = '';
+let lastError = ''; // 使用者操作的結果（開始、停止失敗等）
+let stateError = ''; // 每秒查錄影狀態的錯誤，下次查到就清掉
 
 // 建立元素的小工具。網頁標題等外部文字一律用 textContent，不用 innerHTML。
 function el(tag, props = {}, ...children) {
@@ -33,8 +34,9 @@ async function send(msg) {
 async function refreshState() {
   try {
     state = (await send({ type: 'getState' })).state;
+    stateError = '';
   } catch (e) {
-    lastError = e.message;
+    stateError = e.message;
   }
 }
 
@@ -89,7 +91,9 @@ function renderCurrent() {
     );
     renderPresetWarning();
   }
-  if (lastError) box.append(el('div', { class: 'error', textContent: lastError }));
+  for (const text of [lastError, stateError]) {
+    if (text) box.append(el('div', { class: 'error', textContent: text }));
+  }
   for (const e of (state.errors || []).slice(0, 3)) {
     box.append(el('div', {
       class: 'error',
@@ -463,7 +467,7 @@ function initReclog() {
 
 function renderAll(force = false) {
   // 只有錄影清單或目前分頁狀態變了才重建畫面，避免按鈕在點擊時被換掉
-  const key = `${state.recordings.map((r) => `${r.id}:${r.part}:${r.error || ''}:${r.monitorMuted}:${r.paused}`).join(',')}|${currentRec()?.id || ''}|${state.errors?.[0]?.time || ''}`;
+  const key = `${state.recordings.map((r) => `${r.id}:${r.part}:${r.error || ''}:${r.monitorMuted}:${r.paused}`).join(',')}|${currentRec()?.id || ''}|${state.errors?.[0]?.time || ''}|${stateError}`;
   if (force || key !== structureKey) {
     structureKey = key;
     renderCurrent();

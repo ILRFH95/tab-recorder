@@ -10,9 +10,14 @@ let lastTick = 0;
 let creating = null;
 const badgedTabs = new Set();
 
+// 錄影程序在不在，而且可以收訊息
 async function hasOffscreen() {
-  const ctx = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
-  return ctx.length > 0;
+  const exists = async () => (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length > 0;
+  const found = await exists();
+  if (!creating) return found;
+  // 正在建立：這時清單裡可能已經有它，但程式還沒載入完，傳訊息會失敗，等建立完再看
+  await creating.catch(() => {});
+  return exists();
 }
 
 async function ensureOffscreen() {
