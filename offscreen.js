@@ -56,6 +56,20 @@ async function handle(msg) {
       }
       return {};
     }
+    case 'setPaused': {
+      // 狀態切換整段同步完成（中間沒有 await），回覆時就已經生效
+      const rec = recs.get(msg.id);
+      if (!rec || rec.stopping) throw new Error('錄影已經結束');
+      setUserPaused(rec, Boolean(msg.paused));
+      return { state: snapshot() };
+    }
+    case 'togglePause': {
+      // 快捷鍵用：在同一個同步區塊裡找錄影並切換，連按會照順序生效，不用先查再切
+      const rec = [...recs.values()].find((r) => r.tabId === msg.tabId && !r.stopping);
+      if (!rec) throw new Error('這個分頁沒有在錄影');
+      setUserPaused(rec, !rec.userPaused);
+      return { state: snapshot() };
+    }
     case 'setMonitorMuted': {
       const rec = recs.get(msg.id);
       if (!rec?.monitor) throw new Error('這個錄影沒有錄聲音');
@@ -120,14 +134,15 @@ function snapshot() {
       tabId: r.tabId,
       title: r.title,
       startedAt: r.startedAt,
-      segStartedAt: r.current?.startedAt ?? null,
+      // 顯示「第 N 段」時間用：加上這段的手動暫停時間，算出來的時間就不含暫停
+      segStartedAt: r.current ? r.current.startedAt + r.current.pausedMs : null,
       paused: r.paused,
       pausedAt: r.pausedAt,
+      userPaused: r.userPaused,
+      userPausedAt: r.userPausedAt,
       pausedMs: r.pausedMs,
       part: r.part,
       cropLabel: r.cropLabel,
-      crop: r.crop || null, // 範圍（分頁可視區的比例），隱藏游標用
-      hideCursor: Boolean(r.settings.hideCursor), // 這次錄影開始時的設定
       size: r.cropper.info.outW ? `${r.cropper.info.outW}×${r.cropper.info.outH}` : '',
       error: r.error || null,
       source: r.source,
@@ -164,9 +179,11 @@ async function start(msg) {
     stopping: false,
     rotating: false,
     error: null,
-    paused: false, // 自動暫停中：沒有正在寫的檔案（current 是 null）
-    pausedAt: null,
+    paused: false, // 暫停中（自動暫停：沒有正在寫的檔案，current 是 null；手動暫停：檔案還開著，mr 是 paused）
+    pausedAt: null, // 這次暫停的起點，「錄影時間」扣除用
     pausedMs: 0, // 累計暫停時間，不算進錄影時間
+    userPaused: false, // 使用者手動暫停；暫停中不自動暫停、不自動恢復、不分段
+    userPausedAt: null, // 按下手動暫停的時間（顯示「已暫停 mm:ss」用；自動暫停中才按時 pausedAt 比它早）
     quietSince: null,
     activeSince: null,
     lastSoundAt: Date.now(),
@@ -266,7 +283,7 @@ async function startSegment(rec) {
       videoBitsPerSecond: rec.bitrateMbps * 1e6,
       audioBitsPerSecond: 128000,
     });
-    seg = { name, mr, startedAt: Date.now(), chain: Promise.resolve(), failed: false };
+    seg = { name, mr, startedAt: Date.now(), chain: Promise.resolve(), failed: false, pausedMs: 0 }; // pausedMs：這段裡手動暫停的時間，分段計時要扣掉
     seg.stopped = new Promise((resolve) => { mr.onstop = resolve; });
     mr.ondataavailable = (e) => {
       if (!e.data.size || seg.failed) return;
@@ -307,6 +324,14 @@ async function startSegment(rec) {
     console.warn('[recLog]', err);
   }
   rec.current = seg;
+  // 開檔期間使用者按了暫停：新的一段也要是暫停的。失敗只記錯誤，不能影響舊段收尾
+  if (rec.userPaused) {
+    try {
+      seg.mr.pause();
+    } catch (err) {
+      noteError(rec.title, `新的一段無法暫停：${err.message}`);
+    }
+  }
   // 新的一段先開始再結束舊的，兩段之間不會有空檔
   if (prev) finishSegment(rec, prev, 'rotate');
 }
@@ -393,8 +418,48 @@ function resumeRecording(rec) {
     .finally(() => { rec.rotating = false; sendTick(); });
 }
 
+// 手動暫停／繼續。整段同步執行：mr.pause()／resume() 先呼叫，成功了才改旗標，拋錯就讓呼叫端回報、狀態不變
+function setUserPaused(rec, paused) {
+  if (rec.userPaused === paused) return; // 重複按同一個方向：視為成功，不動作
+  const now = Date.now();
+  const seg = rec.current;
+  if (paused) {
+    // 自動暫停中（rec.paused 已經是 true、沒有 current）：pausedAt 不變
+    if (!rec.paused && seg?.mr.state === 'recording') {
+      seg.mr.pause();
+      seg.mr.requestData(); // 還沒寫出的最後一小段先寫進硬碟，暫停中當機才救得回來
+    }
+    rec.userPaused = true;
+    rec.userPausedAt = now;
+    if (!rec.paused) {
+      rec.paused = true;
+      rec.pausedAt = now;
+    }
+  } else if (seg || rec.rotating) {
+    // 有正在寫的檔案，或新的一段正在開（這時 seg 可能是 null）：接著錄在同一個檔案
+    if (seg?.mr.state === 'paused') seg.mr.resume();
+    rec.userPaused = false;
+    rec.userPausedAt = null;
+    if (rec.paused) {
+      if (seg) seg.pausedMs += now - Math.max(rec.pausedAt, seg.startedAt); // 新段是暫停中才開的，從它開始的時間算
+      rec.pausedMs += now - rec.pausedAt; // 先用舊的 pausedAt 算完再清掉
+      rec.paused = false;
+      rec.pausedAt = null;
+    }
+    rec.quietSince = null;
+    rec.activeSince = null;
+    rec.lastSoundAt = now;
+  } else {
+    // 自動暫停中、沒有正在寫的檔案：等同自動恢復，開新檔案
+    rec.userPaused = false;
+    rec.userPausedAt = null;
+    resumeRecording(rec);
+  }
+  sendTick();
+}
+
 function checkAutoPause(rec, now) {
-  if (!rec.settings.autoPause || rec.stopping || rec.rotating) return;
+  if (!rec.settings.autoPause || rec.stopping || rec.rotating || rec.userPaused) return;
   // 追蹤程式每 10 秒至少回報一次；超過 25 秒沒消息（例如換頁）就不採用舊的影片狀態，只看畫面
   const videoGone = rec.videoGone && now - rec.videoStateAt < 25000;
   const hasPicture = !rec.cropper.info.dark && !videoGone;
@@ -439,7 +504,8 @@ setInterval(() => {
   for (const rec of recs.values()) {
     checkAutoPause(rec, now);
     const segMs = rec.settings.segmentMinutes * 60000;
-    if (segMs > 0 && rec.current && !rec.stopping && !rec.rotating && now - rec.current.startedAt >= segMs) {
+    // 手動暫停中不分段；時間扣掉這段裡暫停的部分，繼續後錄滿剩下的時間才分段
+    if (segMs > 0 && rec.current && !rec.paused && !rec.stopping && !rec.rotating && now - rec.current.startedAt - rec.current.pausedMs >= segMs) {
       rec.rotating = true;
       startSegment(rec)
         .catch((err) => noteError(rec.title, `分段失敗，繼續錄在同一個檔案：${err.message}`))

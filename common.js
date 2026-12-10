@@ -8,7 +8,6 @@ export const DEFAULT_SETTINGS = {
   bitrateMbps: 6,
   fps: 30,
   autoPause: true, // 沒畫面也沒聲音 30 秒就自動暫停，恢復後存成新檔案
-  hideCursor: true, // 滑鼠在錄影範圍內時把游標換成透明，錄影裡就不會有游標（見 cursor-hider.js）
 };
 
 export async function getSettings() {
@@ -21,7 +20,7 @@ export async function getSettings() {
 
 const pad = (n) => String(n).padStart(2, '0');
 
-// 實際錄到的時間：從開始到現在，扣掉自動暫停的時間
+// 實際錄到的時間：從開始到現在，扣掉暫停（自動或手動）的時間
 export function recordedMs(r, now = Date.now()) {
   return now - r.startedAt - (r.pausedMs || 0) - (r.pausedAt ? now - r.pausedAt : 0);
 }

@@ -17,6 +17,10 @@
     "toggle-recording": {
       "suggested_key": { "default": "Alt+Shift+R" },
       "description": "開始／停止錄目前分頁（整個分頁）"
+    },
+    "toggle-pause": {
+      "suggested_key": { "default": "Alt+Shift+P" },
+      "description": "暫停／繼續錄目前分頁"
     }
   }
 }

@@ -261,7 +261,6 @@ export function segmentStartEntry(rec, seg, part, concurrent) {
     bitrateMbps: orNull(rec.bitrateMbps),
     mime: rec.mime || null,
     audio: Boolean(rec.monitor),
-    hideCursor: Boolean(rec.settings?.hideCursor),
     autoPause: Boolean(rec.settings?.autoPause),
   };
 }
@@ -320,7 +319,7 @@ export const CSV_COLUMNS = [
   'start_ms', 'end_ms', 'last_seen_ms',
   'end_reason', 'concurrent', 'crop_kind', 'capture_scale',
   'out_w', 'out_h', 'src_w', 'src_h', 'src_kbps',
-  'fps', 'bitrate_mbps', 'mime', 'audio', 'hide_cursor', 'auto_pause', 'write_error',
+  'fps', 'bitrate_mbps', 'mime', 'audio', 'hide_cursor', 'auto_pause', 'write_error', // hide_cursor：已移除的功能，只有舊紀錄有值
 ];
 
 export function toCsv(rows, now = Date.now()) {

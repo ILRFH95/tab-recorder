@@ -64,11 +64,14 @@ function renderCurrent() {
       el('div', { class: 'row' },
         el('div', { class: 'clock', dataset: { clock: rec.id } }),
         el('span', { class: 'spacer' }),
-        monitorButton(rec),
+        pauseButton(rec),
         el('button', { class: 'primary', textContent: '停止錄影', onclick: () => stop(rec.id) })),
       el('div', { class: 'muted', dataset: { seg: rec.id } }),
       el('div', { class: 'muted', dataset: { src: rec.id } }),
     );
+    // 放在下面一行：和計時、暫停、停止排同一行時，錄超過一小時會擠到折行
+    const monitor = monitorButton(rec);
+    if (monitor) box.append(el('div', { class: 'row', style: 'margin-top:8px' }, monitor));
   } else {
     const sel = el('select', { id: 'crop-sel' },
       el('option', { value: '', textContent: '整個分頁' }),
@@ -228,6 +231,26 @@ function monitorButton(rec, cls = '') {
   });
 }
 
+// 手動暫停／繼續：按下去之後檔案不再寫入，繼續時接著錄在同一個檔案
+function pauseButton(rec, cls = '') {
+  return el('button', {
+    class: cls,
+    textContent: rec.userPaused ? '繼續' : '暫停',
+    onclick: () => setPaused(rec.id, !rec.userPaused),
+  });
+}
+
+async function setPaused(id, paused) {
+  lastError = '';
+  try {
+    state = (await send({ type: 'setPaused', id, paused })).state;
+  } catch (e) {
+    lastError = `${paused ? '暫停' : '繼續'}失敗：${e.message}`;
+    await refreshState();
+  }
+  renderAll(true);
+}
+
 async function setMonitorMuted(id, muted) {
   try {
     state = (await send({ type: 'setMonitorMuted', id, muted })).state;
@@ -255,6 +278,7 @@ function renderRecordings() {
             onclick: () => chrome.tabs.update(r.tabId, { active: true }),
           }),
           monitorButton(r, 'small'),
+          pauseButton(r, 'small'),
           el('button', { class: 'small', textContent: '停止', onclick: () => stop(r.id) })),
         el('div', { class: 'row' },
           el('span', { class: 'rec-clock', dataset: { clock: r.id } }),
@@ -270,9 +294,14 @@ function updateClocks() {
   for (const r of state.recordings) {
     for (const node of document.querySelectorAll(`[data-clock="${r.id}"]`)) node.textContent = fmtClock(recordedMs(r, now));
     const where = `${r.cropLabel}${r.size ? ` ${r.size}` : ''}`;
-    const seg = r.paused
-      ? `沒畫面也沒聲音，自動暫停中 ${fmtClock(now - r.pausedAt)} · ${where}`
-      : `第 ${r.part} 段 ${fmtClock(now - r.segStartedAt)} · ${where}`;
+    // segStartedAt 是 null 而且沒暫停：新的一段還在開檔，這時不能算時間
+    const seg = r.userPaused
+      ? `已暫停 ${fmtClock(now - r.userPausedAt)} · ${where}`
+      : r.paused
+        ? `沒畫面也沒聲音，自動暫停中 ${fmtClock(now - r.pausedAt)} · ${where}`
+        : r.segStartedAt == null
+          ? `準備中 · ${where}`
+          : `第 ${r.part} 段 ${fmtClock(now - r.segStartedAt)} · ${where}`;
     for (const node of document.querySelectorAll(`[data-seg="${r.id}"]`)) node.textContent = seg;
     for (const node of document.querySelectorAll(`[data-src="${r.id}"]`)) node.textContent = sourceLine(r);
   }
@@ -383,7 +412,7 @@ async function deletePreset(id) {
 
 async function initSettings() {
   const s = await getSettings();
-  const fields = ['segmentMinutes', 'folder', 'audio', 'codec', 'bitrateMbps', 'fps', 'autoPause', 'hideCursor'];
+  const fields = ['segmentMinutes', 'folder', 'audio', 'codec', 'bitrateMbps', 'fps', 'autoPause'];
   for (const key of fields) {
     const input = $(`#${key}`);
     if (input.type === 'checkbox') input.checked = s[key];
@@ -467,7 +496,7 @@ function initReclog() {
 
 function renderAll(force = false) {
   // 只有錄影清單或目前分頁狀態變了才重建畫面，避免按鈕在點擊時被換掉
-  const key = `${state.recordings.map((r) => `${r.id}:${r.part}:${r.error || ''}:${r.monitorMuted}:${r.paused}`).join(',')}|${currentRec()?.id || ''}|${state.errors?.[0]?.time || ''}|${stateError}`;
+  const key = `${state.recordings.map((r) => `${r.id}:${r.part}:${r.error || ''}:${r.monitorMuted}:${r.paused}:${r.userPaused}`).join(',')}|${currentRec()?.id || ''}|${state.errors?.[0]?.time || ''}|${stateError}`;
   if (force || key !== structureKey) {
     structureKey = key;
     renderCurrent();
