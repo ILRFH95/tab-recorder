@@ -66,6 +66,7 @@ export function directVideoMain(cmd) {
     const tracks = stream.getTracks().map((t) => (shared ? t.clone() : t));
     return {
       stream,
+      shared,
       video: tracks.find((t) => t.kind === 'video'),
       audio: tracks.find((t) => t.kind === 'audio'),
       release: () => tracks.forEach((t) => t.stop()),
@@ -111,6 +112,7 @@ export function directVideoMain(cmd) {
     const gap = 1e6 / cmd.fps;
     let last = -Infinity, due = -Infinity; // 影格時間戳（微秒）；due：下一格該出現的時間
     let canvas = null, ctx = null;
+    let drawn0 = null; // 第一次重畫即時直播影格的時刻
     for (;;) {
       const { value: frame, done } = await reader.read();
       if (done) return;
@@ -125,8 +127,15 @@ export function directVideoMain(cmd) {
       due = Math.max(due, ts - gap) + gap;
       const fw = frame.displayWidth, fh = frame.displayHeight;
       let next = frame;
+      // 來源是 MediaStream（多半是 WebRTC 的即時直播）時每一格都重畫，不分是不是真的從遠端傳來（分不出來時寧可多畫）：對方傳來的影格自帶「對方拍攝的時間」，比播放的時間早一個緩衝
+      // （實際遇到約 1.2 秒），MediaRecorder 會優先用它當畫面的時間，錄出來畫面就比聲音早。重畫出來的新影格沒有那個時間，
+      // MediaRecorder 才會用影格送進 generator 的當下。只換時間戳、不重畫沒有用（新影格仍沿用原本那一格的資料）
+      let redraw = src.shared;
       // 尺寸相同就原格直接送，不用重畫；不同才等比縮放、補黑邊
       if (fw !== cmd.w || fh !== cmd.h || frame.visibleRect?.width !== cmd.w || frame.visibleRect?.height !== cmd.h) {
+        redraw = true;
+      }
+      if (redraw) {
         if (!canvas) {
           canvas = new OffscreenCanvas(cmd.w, cmd.h);
           ctx = canvas.getContext('2d', { alpha: false });
@@ -142,7 +151,16 @@ export function directVideoMain(cmd) {
         } finally {
           frame.close();
         }
-        next = new VideoFrame(canvas, { timestamp: ts });
+        let stamp = ts;
+        if (src.shared) {
+          // 即時直播的影格時間戳是瀏覽器內部時鐘（開機起算）的讀數，照抄會被 generator 當成拍攝時間寫回去。
+          // 改成從第一格起算：generator 看到時間戳和內部時鐘差超過一分鐘就不採用，改用影格送進來的當下。
+          // 和其他網站的影格一樣（從開始擷取起算）；只有開機後一分鐘內就開始錄影才會被誤採用
+          const now = performance.now();
+          if (drawn0 === null) drawn0 = now;
+          stamp = Math.round((now - drawn0) * 1000);
+        }
+        next = new VideoFrame(canvas, { timestamp: stamp });
       }
       await writer.write(next); // generator 會自己關閉寫入的影格
     }
