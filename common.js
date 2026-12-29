@@ -1,12 +1,13 @@
 // 設定與格式化工具。sw.js 與 popup.js 共用。
 
+export const RECORD_FPS = 30; // 每秒格數，固定
+
 export const DEFAULT_SETTINGS = {
   segmentMinutes: 30, // 0 = 不分段
   folder: 'ScreenRecorder', // 存在「下載」資料夾底下的子資料夾
   audio: true,
   codec: 'auto', // auto | h264 | vp8 | vp9
   bitrateMbps: 6,
-  fps: 30,
   autoPause: true, // 沒畫面也沒聲音 30 秒就自動暫停，恢復後存成新檔案
   directVideo: false, // 「自動框住影片」時直接錄網頁裡的影片，不擷取分頁畫面
 };
